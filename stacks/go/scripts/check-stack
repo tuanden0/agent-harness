@@ -1,0 +1,51 @@
+#!/bin/sh
+# Go part of scripts/check: format, vet, feature boundaries (AGENTS.md "Structure" 2),
+# no comments and no import "unsafe" in features/ and internal/ (AGENTS.md "Trust"), tests.
+cd "$(dirname "$0")/.." || exit 1
+
+for tool in go gofmt; do
+  command -v "$tool" >/dev/null || { echo "STACK: $tool not found. Install Go: https://go.dev/dl/"; exit 1; }
+done
+
+# Same files go fmt ./... would see: no testdata/, vendor/ or hidden dirs.
+# gofiles <dir> [find action...]: the filters must come before the action.
+gofiles() { dir=$1; shift; find "$dir" -name '*.go' -not -path '*/testdata/*' -not -path './vendor/*' -not -path './.*' "$@"; }
+
+unformatted=$(gofiles . -exec gofmt -l {} +)
+if [ -n "$unformatted" ]; then
+  echo "FORMAT: $unformatted"
+  echo "Fix: gofmt -w <file>"
+  exit 1
+fi
+
+go vet ./... || exit 1
+
+# Boundary: read import lines from the source, not go list, so files behind build tags
+# or for another GOOS count too. gofmt above guarantees the canonical layout:
+#   import "x"   import name "x"   import (\n\t"x"\n\tname "x"\n)
+mod=$(awk '{ sub(/\r$/, "") } $1 == "module" { print $2; exit }' go.mod)
+[ -n "$mod" ] || { echo "STACK: no module line in go.mod"; exit 1; }
+if [ -d features ]; then
+  gofiles features -exec awk -v m="$mod/features/" '
+    FNR == 1 { split(FILENAME, part, "/"); a = part[2]; inblock = 0 }  # features/<a>/...
+    { sub(/\r$/, "") }
+    /^[ \t]*\/\// { next }  # a commented-out import is not an import
+    /^import \(/ { inblock = 1; next }
+    inblock && /^\)/ { inblock = 0; next }
+    (inblock || /^import /) && match($0, /"[^"]+"/) {
+      path = substr($0, RSTART + 1, RLENGTH - 2)
+      if (index(path, m) != 1) next
+      b = substr(path, length(m) + 1); sub(/\/.*/, "", b)
+      if (b != a) { print "BOUNDARY: features/" a " imports features/" b " (in " FILENAME ")"; bad = 1 }
+    }
+    END {
+      if (bad) {
+        print "Fix: move the shared code to internal/<name>, or pass it in from main. A feature never imports another feature."
+        exit 1
+      }
+    }' {} + || exit 1
+fi
+
+go run scripts/lint.go || exit 1
+
+go test ./... || exit 1

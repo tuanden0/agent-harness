@@ -1,0 +1,89 @@
+#!/bin/sh
+# Mechanical gates of the flow (AGENTS.md "Flow", "Review and acceptance"), the same for every language:
+#   - .claude/skills, when present, is an exact copy of .agents/skills
+#   - every task file: a ## Plan section, a non-empty "Done check:", a "verify: <command>" on every step
+#   - a started task (a ticked step, or anything under ## Evidence): Planned-by, a plan approved by
+#     another reviewer, and acceptance tests whose hash still matches "Locked:" (or "Tests: none")
+# Keys count only in their own section (## Input, ## Plan review, ## Acceptance) and only once.
+# This catches an edited test; a deliberate re-lock is caught in CI by scripts/check-locks.
+cd "$(dirname "$0")/.." || exit 1
+fail=0
+
+if [ -d .claude/skills ] && ! diff -r .agents/skills .claude/skills >/dev/null; then
+  echo "KIT: .claude/skills differs from .agents/skills"
+  echo "Fix: edit .agents/skills, then: rm -rf .claude/skills && cp -r .agents/skills .claude/skills"
+  fail=1
+fi
+
+for f in .harness/tasks/*.md; do
+  [ -e "$f" ] || continue
+  [ "$(basename "$f")" = _template.md ] && continue
+  # awk prints the problems it finds, then one last line: META <started 0|1> <none 0|1> <Tests> | <Locked>
+  out=$(awk -v f="$f" '
+    function trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s); return s }
+    function key(k) {
+      if ((sec, k) in got) print "TASK: " f ":" NR " duplicate " k " line"
+      got[sec, k] = 1
+      s = $0; sub(/^[^:]*:/, "", s); return trim(s)
+    }
+    { sub(/\r$/, "") }  # CRLF from Windows editors would make an empty value look non-empty
+    /^[ \t]*##[ \t]/ {
+      h = $0; sub(/^[ \t]*##[ \t]+/, "", h); h = tolower(h)
+      sec = h ~ /^plan review/ ? "review" : h ~ /^plan/ ? "plan" : h ~ /^acceptance/ ? "acceptance" \
+          : h ~ /^input/ ? "input" : h ~ /^evidence/ ? "evidence" : "other"
+      if (sec == "plan") hasplan = 1
+      next
+    }
+    sec == "input" && /^Done check:/ { seen = 1; if (key("Done check:") == "") print "TASK: " f ":" NR " Done check is empty" }
+    sec == "input" && /^Planned-by:/ { planner = tolower(key("Planned-by:")) }
+    sec == "review" && /^Reviewed-by:/ { reviewer = tolower(key("Reviewed-by:")) }
+    sec == "review" && /^Verdict:/ { verdict = tolower(key("Verdict:")); word = verdict; sub(/[^a-z].*/, "", word) }
+    sec == "acceptance" && /^Tests:/ { tests = key("Tests:") }
+    sec == "acceptance" && /^Locked:/ { locked = key("Locked:") }
+    sec == "evidence" && NF { started = 1 }
+    # a step is any checkbox item: "- [ ]", "* [x]", "1. [X]", "[x]"; its verify needs a real command
+    sec == "plan" && /^[ \t]*(([-*+]|[0-9]+[.)])[ \t]+)?\[[ xX]\]/ {
+      if (!/verify:[ \t]*[^ \t<]/) print "TASK: " f ":" NR " plan step has no verify: <cmd>"
+      if (/^[ \t]*(([-*+]|[0-9]+[.)])[ \t]+)?\[[xX]\]/) started = 1
+    }
+    END {
+      if (!seen) print "TASK: " f " has no Done check: line in ## Input"
+      if (!hasplan) print "TASK: " f " has no ## Plan section"
+      none = (tests ~ /^none([ \t]|$)/)
+      if (none && locked != "") print "TASK: " f " says Tests: none but Locked: is set"
+      if (started) {
+        if (word != "approved") print "TASK: " f " is started but the plan is not approved (Verdict: \"" verdict "\")"
+        if (planner == "") print "TASK: " f " is started but Planned-by: is empty"
+        if (reviewer == "") print "TASK: " f " is started but Reviewed-by: is empty"
+        else if (reviewer == planner) print "TASK: " f " reviewer must differ from planner (" reviewer ")"
+        if (tests == "") print "TASK: " f " is started but ## Acceptance has no Tests:"
+      }
+      print "META " started + 0 " " none " " tests " | " locked
+    }' "$f")
+  problems=$(printf '%s\n' "$out" | grep -v '^META ')
+  meta=$(printf '%s\n' "$out" | grep '^META ')
+  started=$(printf '%s' "$meta" | cut -d' ' -f2)
+  none=$(printf '%s' "$meta" | cut -d' ' -f3)
+  tests=$(printf '%s' "$meta" | sed 's/^META [01] [01] //; s/ | .*//')
+  locked=$(printf '%s' "$meta" | sed 's/.* | //')
+  # Once a lock exists it is checked, started or not: unticking every step must not switch it off.
+  if [ -n "$locked" ] && [ "$none" = 0 ] || { [ "$started" = 1 ] && [ -n "$tests" ] && [ "$none" = 0 ]; }; then
+    if [ -z "$locked" ]; then
+      problems="$problems
+TASK: $f is started but Locked: is empty"
+    elif ! hash=$(sh scripts/acceptance-hash "$f"); then
+      problems="$problems
+$hash"
+    elif [ "$hash" != "$locked" ]; then
+      problems="$problems
+TASK: $f acceptance tests changed after the lock (Locked: $locked, now: $hash)"
+    fi
+  fi
+  if [ -n "$(printf '%s' "$problems" | tr -d '\n')" ]; then
+    printf '%s\n' "$problems" | grep .
+    echo "Fix: see .agents/skills/intake, plan and review-plan; a changed acceptance test needs a new review"
+    fail=1
+  fi
+done
+
+exit $fail

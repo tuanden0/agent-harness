@@ -1,0 +1,15 @@
+#!/bin/sh
+# Mutation testing (AGENTS.md "Trust"): breaks the code on purpose (== to !=, + to -, += to -=)
+# and expects the tests to notice. Slow, so not part of scripts/check; the test skill and CI run it.
+# Fails when tests kill fewer than 80% of the mutants they run (efficacy), or run fewer than
+# 80% of all mutants (coverage): a test that never reaches a line cannot catch a bug in it.
+# usage: sh scripts/mutate   (the whole module: a path filter made it easy to mutate nothing and pass)
+# ponytail: whole repo every run; slow on a big repo, add a package filter that fails on 0 mutants then.
+cd "$(dirname "$0")/.." || exit 1
+command -v go >/dev/null || { echo "STACK: go not found. Install Go: https://go.dev/dl/"; exit 1; }
+# ponytail: gremlins pinned at v0.8.0 (downloaded once into the Go module cache); bump it here.
+go run github.com/go-gremlins/gremlins/cmd/gremlins@v0.8.0 unleash --invert-assignments \
+  --threshold-efficacy 80 --threshold-mcover 80 . || {
+  echo "MUTATION: tests miss too many mutants (LIVED or NOT COVERED above). Fix: add a test case that fails on each listed line"
+  exit 1
+}

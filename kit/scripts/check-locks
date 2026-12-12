@@ -1,0 +1,58 @@
+#!/bin/sh
+# CI gate for a change set (AGENTS.md "Review and acceptance"). Run on a pull request:
+#   sh scripts/check-locks origin/main
+# 1. Acceptance tests locked at <base> are unchanged, and so are their task's Tests: / Locked: lines.
+#    This is what stops a deliberate re-lock: scripts/check-kit alone only sees the current files.
+# 2. A change set that edits anything outside .harness/tasks/ needs a task that was approved, locked
+#    and still open (an unticked step) at <base>: the review lands before the code, in its own change.
+# ponytail: a tasks-only change that reopens an old approved task (a new "- [ ]" step) is trusted like
+# any merged change; renaming or archiving a locked task reads as "deleted". Tighten when it happens.
+cd "$(dirname "$0")/.." || exit 1
+base=$1
+[ -n "$base" ] || { echo "usage: sh scripts/check-locks <base ref>"; exit 2; }
+git rev-parse --verify -q "$base^{commit}" >/dev/null || { echo "LOCK: unknown base ref $base"; exit 1; }
+# Compare with where this branch left the base, so later commits on the base are not counted as ours.
+base=$(git merge-base "$base" HEAD) || { echo "LOCK: no common history with the base ref"; exit 1; }
+
+# acc: from a task file on stdin print "<approved 0|1> <open 0|1> <Tests> | <Locked>"
+acc() {
+  awk '
+    { sub(/\r$/, "") }
+    /^[ \t]*##[ \t]/ { h = $0; sub(/^[ \t]*##[ \t]+/, "", h); h = tolower(h)
+      sec = h ~ /^plan review/ ? "review" : h ~ /^plan/ ? "plan" : h ~ /^acceptance/ ? "acceptance" : "other"; next }
+    sec == "review" && /^Verdict:/ { v = tolower($0); sub(/^verdict:[ \t]*/, "", v); approved = (v ~ /^approved/) }
+    sec == "plan" && /^[ \t]*(([-*+]|[0-9]+[.)])[ \t]+)?\[ \]/ { open = 1 }
+    sec == "acceptance" && /^Tests:/ { t = $0; sub(/^Tests:[ \t]*/, "", t); sub(/[ \t]+$/, "", t) }
+    sec == "acceptance" && /^Locked:/ { l = $0; sub(/^Locked:[ \t]*/, "", l); sub(/[ \t]+$/, "", l) }
+    END { print approved + 0 " " open + 0 " " t " | " l }'
+}
+
+fail=0
+ready=0
+for f in $(git ls-tree -r --name-only "$base" -- .harness/tasks | grep '\.md$' | grep -v '_template\.md$'); do
+  old=$(git show "$base:$f" | acc)
+  set -- $old
+  approved=$1; open=$2
+  old_tl=${old#* * }
+  tests=${old_tl% | *}; locked=${old_tl#* | }
+  # ready = approved, open, and locked (or Tests: none): a missing lock would let the implementer lock their own tests
+  case $tests in none|none[\ \	]*) nolock=1 ;; *) nolock=0 ;; esac
+  if [ "$approved" = 1 ] && [ "$open" = 1 ] && [ -n "$tests" ] && { [ -n "$locked" ] || [ $nolock = 1 ]; }; then ready=1; fi
+  [ -n "$locked" ] || continue
+  if [ ! -f "$f" ]; then
+    echo "LOCK: $f was deleted; it holds a lock from $base"; fail=1; continue
+  fi
+  new=$(acc < "$f")
+  [ "${new#* * }" = "$old_tl" ] || { echo "LOCK: $f changed its Tests: or Locked: line since $base"; fail=1; }
+  for p in $tests; do
+    git diff --quiet "$base" -- "$p" || { echo "LOCK: $p changed since $base (locked by $f)"; fail=1; }
+    [ -z "$(git ls-files --others --exclude-standard -- "$p")" ] || { echo "LOCK: new file in $p since $base (locked by $f)"; fail=1; }
+  done
+done
+
+if [ -n "$(git diff --name-only "$base" -- . ':(exclude).harness/tasks')" ] && [ $ready = 0 ]; then
+  echo "LOCK: this change set edits code, but no task was approved, locked and open at $base"
+  fail=1
+fi
+[ $fail = 0 ] || echo "Fix: land a new plan review (scripts/acceptance-hash, Verdict: approved) in its own change first"
+exit $fail

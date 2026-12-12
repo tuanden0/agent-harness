@@ -1,0 +1,27 @@
+#!/bin/sh
+# Mutation testing (AGENTS.md "Trust"): breaks the code on purpose (=== to !==, + to -) and expects
+# the tests to notice. Slow, so not part of scripts/check; the test skill and CI run it.
+# Fails when the mutation score is under 80% (a line no test runs counts as a survivor).
+# usage: sh scripts/mutate   (all of src/ minus tests: a path filter made it easy to mutate nothing and pass)
+# Needs the devDependency @stryker-mutator/core. Stryker works in a copy (.stryker-tmp/, removed after the run).
+# The excluded names are the test files node --test runs: a mutant killed inside a test would inflate the score.
+# ponytail: .ts only; add .mts/.cts globs when a repo has them.
+cd "$(dirname "$0")/.." || exit 1
+[ -x node_modules/.bin/stryker ] || { echo "STACK: node_modules/.bin/stryker missing. Fix: npm i -D @stryker-mutator/core"; exit 1; }
+tmp=$(mktemp -d) || exit 1
+trap 'rm -rf "$tmp"' EXIT
+cat > "$tmp/stryker.config.json" <<EOF
+{
+  "testRunner": "command",
+  "commandRunner": { "command": "node --test" },
+  "mutate": ["src/**/*.ts", "!src/**/*.test.ts", "!src/**/*-test.ts", "!src/**/*_test.ts",
+             "!src/**/test-*.ts", "!src/**/test.ts", "!src/**/test/**"],
+  "thresholds": { "high": 90, "low": 80, "break": 80 },
+  "reporters": ["clear-text"],
+  "cleanTempDir": "always"
+}
+EOF
+npx --no-install stryker run "$tmp/stryker.config.json" || {
+  echo "MUTATION: mutation score under 80% (Survived / NoCoverage above). Fix: add a test case that fails on each listed mutant"
+  exit 1
+}

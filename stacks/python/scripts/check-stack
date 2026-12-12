@@ -1,0 +1,22 @@
+#!/bin/sh
+# Python part of scripts/check: format, lint, feature boundaries (AGENTS.md "Structure" 2),
+# no comments or docstrings in features/ and internal/ (AGENTS.md "Trust"), tests.
+cd "$(dirname "$0")/.." || exit 1
+
+# On Windows "python3" can be a Store stub that only prints a message, and a python.org
+# install without "Add to PATH" leaves only the "py" launcher, so run each candidate.
+py=
+for c in python3 python py; do
+  "$c" -c 'import sys' >/dev/null 2>&1 && { py=$c; break; }
+done
+[ -n "$py" ] || { echo "STACK: python not found. Install Python 3: https://www.python.org/downloads/"; exit 1; }
+command -v ruff >/dev/null || { echo "STACK: ruff not found. Install: $py -m pip install ruff"; exit 1; }
+"$py" -m pytest --version >/dev/null 2>&1 || { echo "STACK: pytest not found. Install: $py -m pip install pytest"; exit 1; }
+
+ruff format --check . || { echo "FORMAT: files above need formatting"; echo "Fix: ruff format ."; exit 1; }
+ruff check . || exit 1
+"$py" scripts/boundary.py || exit 1
+"$py" scripts/comments.py || exit 1
+# Exit 5 = no tests collected: a repo with no tests yet passes, as go test ./... does.
+"$py" -m pytest -q; rc=$?
+[ $rc -eq 0 ] || [ $rc -eq 5 ] || exit 1

@@ -1,0 +1,32 @@
+#!/bin/sh
+# Prints the sha256 of a task's acceptance tests: the value its "Locked:" line must hold.
+# usage: sh scripts/acceptance-hash .harness/tasks/<slug>.md
+# "Tests:" (in ## Acceptance) lists files or folders; a folder counts every file in it, so a file
+# added next to the tests (a TestMain, a conftest.py) changes the hash. Paths are sorted and each
+# file is hashed with its path and without CR, so the lock survives a Windows checkout and a rename shows.
+# ponytail: paths with spaces are not supported; quote-aware parsing when someone needs them.
+cd "$(dirname "$0")/.." || exit 1
+task=$1
+[ -f "$task" ] || { echo "TASK: no task file $task"; exit 1; }
+tests=$(awk '
+  { sub(/\r$/, "") }
+  /^[ \t]*##[ \t]/ { h = tolower($0); acc = (h ~ /^[ \t]*##[ \t]+acceptance/); next }
+  acc && /^Tests:/ { sub(/^Tests:[ \t]*/, ""); sub(/[ \t]+$/, ""); print; exit }' "$task")
+[ -n "$tests" ] || { echo "TASK: $task has no Tests: line in ## Acceptance"; exit 1; }
+files=$(for p in $tests; do
+  if [ -d "$p" ]; then
+    find "$p" -type f -not -name '.*' -not -path '*/bin/*' -not -path '*/obj/*' -not -path '*/__pycache__/*' \
+      -not -path '*/node_modules/*' -not -path '*/.pytest_cache/*'
+  elif [ -f "$p" ]; then
+    echo "$p"
+  else
+    echo "MISSING $p"
+  fi
+done | LC_ALL=C sort)  # C locale: the same order on every machine, or the hash differs
+missing=$(printf '%s\n' "$files" | grep '^MISSING ' | head -1)
+[ -z "$missing" ] || { echo "TASK: acceptance test ${missing#MISSING } is missing"; exit 1; }
+if command -v sha256sum >/dev/null; then sum=sha256sum; else sum="shasum -a 256"; fi
+for p in $files; do
+  printf '%s\n' "$p"
+  tr -d '\r' < "$p"
+done | $sum | cut -d' ' -f1

@@ -1,0 +1,159 @@
+#!/bin/sh
+# .NET part of scripts/check: solution membership, feature boundaries (AGENTS.md "Structure" 2),
+# no comments in features/ and internal/ (AGENTS.md "Trust"), build with warnings as errors, format, tests.
+# Each feature is its own project (features/<Name>/, tests in features/<Name>.Tests/), so the
+# compiler already refuses a type from a project that is not referenced; this script forbids the reference.
+# Needs SDK 8+ (dotnet msbuild -getItem).
+cd "$(dirname "$0")/.." || exit 1
+
+command -v dotnet >/dev/null || { echo "STACK: dotnet not found. Install the .NET SDK: https://dotnet.microsoft.com/download"; exit 1; }
+
+sln=$(ls ./*.sln ./*.slnx 2>/dev/null)
+[ "$(printf '%s\n' "$sln" | grep -c .)" -eq 1 ] || { echo "STACK: need exactly one .sln or .slnx at the repo root, found: $sln"; exit 1; }
+
+# A project missing from the solution would be neither built nor tested, so every check below would skip it.
+listed=$(dotnet sln "$sln" list | tr -d '\r' | tr '\\' / | grep '\.csproj$')
+missing=$(find . -name '*.csproj' -not -path './.*' -not -path '*/bin/*' -not -path '*/obj/*' | sed 's#^\./##' | while read -r p; do
+  printf '%s\n' "$listed" | grep -qxF "$p" || echo "SLN: $p is not in $sln"
+done)
+if [ -n "$missing" ]; then
+  echo "$missing"
+  echo "Fix: dotnet sln $sln add <project>"
+  exit 1
+fi
+
+# Boundary: what MSBuild evaluates (imports, conditions, $(Properties) applied), read with -getItem:
+#   project under features/<a> (any <a>.* sibling such as <a>.Tests counts as <a>) -> no features/<b>
+#   project under internal/                                                        -> no features/ at all
+# checked for ProjectReference and for Compile items (a linked source file is a reference too).
+# Paths compare lowercased: Windows and macOS resolve "Features/" and "features/" to the same folder.
+# The repo root comes from the same JSON (the project's directory minus its depth), so both sides
+# carry MSBuild's escaping (JSON escapes a non-ASCII or + & ' character) and its view of symlinks.
+bad=$(find . -name '*.csproj' -not -path './.*' -not -path '*/bin/*' -not -path '*/obj/*' | sed 's#^\./##' | while read -r proj; do
+  case "$proj" in
+    features/*) a=${proj#features/}; a=${a%%/*}; a=${a%%.*}; owner="features/$a" ;;
+    internal/*) a=; owner=internal ;;
+    *) continue ;;  # a host project wires features together, so it may reference them
+  esac
+  json=$(dotnet msbuild "$proj" -getProperty:MSBuildProjectDirectory -getProperty:Nullable -getItem:ProjectReference -getItem:Compile) || { echo "STACK: cannot evaluate $proj"; continue; }
+  json=$(printf '%s\n' "$json" | tr -d '\r' | sed 's#\\\\#/#g')
+  pdir=$(printf '%s\n' "$json" | sed -n 's/.*"MSBuildProjectDirectory": "\(.*\)",\{0,1\}$/\1/p')
+  [ -n "$pdir" ] || { echo "STACK: no MSBuildProjectDirectory for $proj"; continue; }  # fail closed: an empty root would match nothing
+  nullable=$(printf '%s\n' "$json" | sed -n 's/.*"Nullable": "\(.*\)",\{0,1\}$/\1/p')
+  [ "$(printf '%s' "$nullable" | tr 'A-Z' 'a-z')" = enable ] || echo "HATCH: $proj has Nullable '$nullable', want enable"
+  depth=$(dirname "$proj" | awk -F/ '{ print NF }')
+  lfeat=$(printf '%s\n' "$pdir" | awk -F/ -v n="$depth" '{ for (i = 1; i <= NF - n; i++) printf "%s/", $i; print "features/" }' | tr 'A-Z' 'a-z')
+  printf '%s\n' "$json" | grep '"FullPath":' | sed 's/.*"FullPath": "//; s/",\{0,1\}$//' | while read -r path; do
+    lpath=$(printf '%s' "$path" | tr 'A-Z' 'a-z')
+    case "$lpath" in
+      "$lfeat"*)
+        b=$(printf '%s' "$path" | cut -c $((${#lfeat} + 1))-); b=${b%%/*}; b=${b%%.*}
+        [ "$(printf '%s' "$b" | tr 'A-Z' 'a-z')" = "$(printf '%s' "$a" | tr 'A-Z' 'a-z')" ] || echo "BOUNDARY: $owner references features/$b (in $proj)" ;;
+    esac
+  done
+done)
+if [ -n "$bad" ]; then
+  echo "$bad"
+  printf '%s\n' "$bad" | grep -q '^HATCH' && echo "Fix: set <Nullable>enable</Nullable> for every project under features/ and internal/ (AGENTS.md Trust)."
+  printf '%s\n' "$bad" | grep -q '^BOUNDARY' && echo "Fix: move the shared code to internal/<Name>, or pass it in from the host project. A feature never references another feature, and internal/ never references features/."
+  exit 1
+fi
+
+# No comments (a license header aside) and no escape hatches (! null-forgiving, dynamic, #nullable disable)
+# in features/ and internal/ (AGENTS.md "Trust"). Roslyn ships inside the SDK only as compiler
+# internals; calling it means building a helper project on every check. So a small lexer walks strings
+# ("...", @"...", $"..." and $"""...""" with nested holes, raw """...""") and chars, and reports what it finds
+# outside them. A license header is a comment group before the first code, holding SPDX-License-Identifier:
+# or Copyright (c) / © / <year>, with a blank line after it. Every word dynamic counts except after a dot,
+# so a member named dynamic is reported too: rename it.
+dirs=
+for d in features internal; do [ -d "$d" ] && dirs="$dirs $d"; done
+if [ -n "$dirs" ]; then
+  comments=$(find $dirs -name '*.cs' -not -path '*/bin/*' -not -path '*/obj/*' -not -path '*/.*' -exec env LC_ALL=C awk -v sq="'" '
+    function report(kind, text) {
+      sub(/^[ \t]+/, "", text); out = kind ": " FILENAME ":" FNR ": " substr(text, 1, 80)
+      if (header && kind == "COMMENT") { gbuf = gbuf out "\n"; if (tolower(text) ~ lic) glic = 1 } else print out
+    }
+    function closegroup() { if (!glic) pbuf = pbuf gbuf; gbuf = ""; glic = 0 }
+    function endheader() { if (header) printf "%s%s", pbuf, gbuf; header = 0; pbuf = ""; gbuf = ""; glic = 0 }
+    function push(kind) { sp++; back[sp] = kind; depth[sp] = 0; bfence[sp] = fence; bnd[sp] = nd; st = "code" }
+    function prevword(k) { k = i - 1; while (k > 0 && substr(line, k, 1) ~ /[A-Za-z0-9_]/) k--; return substr(line, k + 1, i - 1 - k) }
+    BEGIN {
+      lic = "spdx-license-identifier:|copyright +(\\(c\\)|\302\251|[0-9][0-9][0-9][0-9])"
+      kw = "^(return|await|yield|throw|case|when|is|in|else|not|and|or|where|select|orderby|on|equals|by|let)$"
+    }
+    FNR == 1 { endheader(); st = "code"; sp = 0; header = 1; sub(/^\357\273\277/, "") }
+    END { endheader() }
+    { sub(/\r$/, ""); line = $0; n = length(line); i = 1 }
+    header && st == "block" && tolower(line) ~ lic { glic = 1 }
+    header && st == "code" && line ~ /^[ \t]*$/ { closegroup(); next }
+    st == "code" && line ~ /^[ \t]*#/ { endheader() }
+    st == "code" && line ~ /^[ \t]*#[ \t]*pragma[ \t]+warning[ \t]+disable/ { report("SUPPRESS", line); next }
+    st == "code" && line ~ /^[ \t]*#[ \t]*nullable[ \t]+disable/ { report("HATCH", line); next }
+    st == "code" && line ~ /^[ \t]*#[ \t]*(region|endregion)/ { report("COMMENT", line); next }
+    st == "code" && line ~ /^[ \t]*#/ { next }
+    {
+      while (i <= n) {
+        c = substr(line, i, 1); c2 = substr(line, i, 2)
+        if (st == "code") {
+          if (c2 == "//") { report("COMMENT", substr(line, i)); break }
+          if (c2 == "/*") { report("COMMENT", substr(line, i)); st = "block"; i += 2; continue }
+          if (c != " " && c != "\t") endheader()
+          if (c == "!" && i > 1 && substr(line, i + 1, 1) != "=" && substr(line, i - 1, 1) ~ /[A-Za-z0-9_)\]]/ && prevword() !~ kw) { report("HATCH", line); i++; continue }
+          if (c ~ /[A-Za-z_]/ && (i == 1 || substr(line, i - 1, 1) !~ /[A-Za-z0-9_@.]/)) {
+            j = i; while (substr(line, j, 1) ~ /[A-Za-z0-9_]/) j++
+            if (substr(line, i, j - i) == "dynamic") report("HATCH", line)
+            i = j; continue
+          }
+          if (sp > 0 && c == "{") { depth[sp]++; i++; continue }
+          if (sp > 0 && c == "}") { if (depth[sp] == 0) { st = back[sp]; fence = bfence[sp]; nd = bnd[sp]; sp-- } else depth[sp]--; i++; continue }
+          if (c == "@" && substr(line, i + 1, 2) == "$\"") { st = "iverbatim"; i += 3; continue }
+          if (c2 == "@\"") { st = "verbatim"; i += 2; continue }
+          if (c == "$") {
+            j = i; while (substr(line, j, 1) == "$") j++
+            if (substr(line, j, 2) == "@\"") { st = "iverbatim"; i = j + 2; continue }
+            if (substr(line, j, 3) == "\"\"\"") {
+              q = 0; while (substr(line, j + q, 1) == "\"") q++
+              st = "iraw"; fence = substr(line, j, q); nd = j - i; i = j + q; continue
+            }
+            if (substr(line, j, 1) == "\"") { st = "istring"; i = j + 1; continue }
+            i = j; continue
+          }
+          if (c == "\"") {
+            q = 0; while (substr(line, i + q, 1) == "\"") q++
+            if (q >= 3) { st = "raw"; fence = substr(line, i, q); i += q; continue }
+            st = "string"; i++; continue
+          }
+          if (c == sq) { st = "char"; i++; continue }
+          i++; continue
+        }
+        if (st == "block") { if (c2 == "*/") { st = "code"; i += 2 } else i++; continue }
+        if (st == "raw") { if (substr(line, i, length(fence)) == fence) { st = "code"; i += length(fence) } else i++; continue }
+        if (st == "iraw") {
+          if (substr(line, i, length(fence)) == fence) { st = "code"; i += length(fence); continue }
+          if (c == "{") {
+            m = 0; while (substr(line, i + m, 1) == "{") m++
+            i += m; if (m >= nd) push("iraw"); continue
+          }
+          i++; continue
+        }
+        if ((st == "istring" || st == "iverbatim") && c2 == "{{") { i += 2; continue }
+        if ((st == "istring" || st == "iverbatim") && c == "{") { push(st); i++; continue }
+        if (st == "verbatim" || st == "iverbatim") { if (c2 == "\"\"") { i += 2; continue } if (c == "\"") st = "code"; i++; continue }
+        if (c == "\\") { i += 2; continue }
+        if (((st == "string" || st == "istring") && c == "\"") || (st == "char" && c == sq)) st = "code"
+        i++
+      }
+      if (st == "string" || st == "istring" || st == "char") { st = "code"; sp = 0 }
+    }' {} +)
+  if [ -n "$comments" ]; then
+    echo "$comments"
+    printf '%s\n' "$comments" | grep -q '^COMMENT\|^SUPPRESS' && echo "Fix: delete it; fix a warning instead of silencing it. A name, a type or a test says why; a check enforces a rule; an exception goes in the task file (AGENTS.md Trust)."
+    printf '%s\n' "$comments" | grep -q '^HATCH' && echo "Fix: remove the escape hatch. Model the type so the compiler accepts the code; parse untyped data once at the boundary (AGENTS.md Trust)."
+    exit 1
+  fi
+fi
+
+dotnet build "$sln" -warnaserror -nologo -v quiet || exit 1
+dotnet format "$sln" --verify-no-changes --no-restore || { echo "FORMAT: files above need formatting"; echo "Fix: dotnet format $sln"; exit 1; }
+dotnet test "$sln" --no-build -nologo -v quiet || exit 1

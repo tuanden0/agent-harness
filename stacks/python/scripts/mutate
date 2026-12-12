@@ -1,0 +1,46 @@
+#!/bin/sh
+# Mutation testing (AGENTS.md "Trust"): breaks the code on purpose (== to !=, + to -) and expects
+# the tests to notice. Slow, so not part of scripts/check; the test skill and CI run it.
+# Fails when more than 20% of the mutants survive pytest (a line no test runs always survives).
+# usage: sh scripts/mutate   (the whole repo minus tests: a path filter made it easy to mutate nothing and pass)
+# Uses cosmic-ray (runs on Windows; mutmut needs fork). It edits files in place and restores
+# them after each mutant: do not edit the repo while it runs, and run it on a clean checkout.
+cd "$(dirname "$0")/.." || exit 1
+py=
+for c in python3 python py; do
+  "$c" -c 'import sys' >/dev/null 2>&1 && { py=$c; break; }
+done
+[ -n "$py" ] || { echo "STACK: python not found. Install Python 3: https://www.python.org/downloads/"; exit 1; }
+for t in cosmic-ray cr-filter-operators cr-report cr-rate; do
+  command -v $t >/dev/null || { echo "STACK: $t not found. Install: $py -m pip install cosmic-ray"; exit 1; }
+done
+tmp=$(mktemp -d) || exit 1
+trap 'rm -rf "$tmp"' EXIT
+cat > "$tmp/cr.toml" <<EOF
+[cosmic-ray]
+module-path = "."
+timeout = 60.0
+# Tests and installed packages are not code under test: the folders scripts/boundary.py skips, plus tests/ and test/.
+excluded-modules = ["**/test_*.py", "**/*_test.py", "**/conftest.py", "scripts/*", "**/.*/**", "**/tests/**",
+  "**/test/**", "**/venv/**", "**/site-packages/**", "**/node_modules/**", "**/testdata/**", "**/__pycache__/**"]
+test-command = "$py -m pytest -x -q -p no:cacheprovider"
+
+[cosmic-ray.distributor]
+name = "local"
+
+# Swapping == / != for is / is not on values almost never changes behavior a test can see
+# (equivalent mutants), so they only add noise to the score. Regexes from cosmic-ray's filters docs.
+[cosmic-ray.filters.operators-filter]
+exclude-operators = [
+  "core/ReplaceComparisonOperator_Is(Not)?_(Not)?(Eq|[LG]tE?)",
+  "core/ReplaceComparisonOperator_(Not)?(Eq|[LG]tE?)_Is(Not)?",
+]
+EOF
+cosmic-ray init "$tmp/cr.toml" "$tmp/s.sqlite" && cr-filter-operators "$tmp/s.sqlite" "$tmp/cr.toml" &&
+  cosmic-ray exec "$tmp/cr.toml" "$tmp/s.sqlite" || {
+  echo "STACK: cosmic-ray failed (see above)"; exit 1; }
+cr-report "$tmp/s.sqlite" --show-pending 2>/dev/null | grep -B1 -A12 'SURVIVED' | grep -vE '^(--|\[job-id\])'
+cr-rate --fail-over 20 "$tmp/s.sqlite" || {
+  echo "MUTATION: tests let more than 20% of mutants survive (diffs above). Fix: add a test case that fails on each changed line"
+  exit 1
+}

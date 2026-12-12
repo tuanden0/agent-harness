@@ -1,0 +1,6 @@
+#!/bin/sh
+# The one done check (AGENTS.md "Commands"): shared gates, then the language stack.
+cd "$(dirname "$0")/.." || exit 1
+sh scripts/check-kit || exit 1
+sh scripts/check-stack || exit 1
+echo "check: ok"

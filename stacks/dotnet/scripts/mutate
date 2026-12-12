@@ -1,0 +1,19 @@
+#!/bin/sh
+# Mutation testing (AGENTS.md "Trust"): breaks the code on purpose (== to !=, + to -) and expects
+# the tests to notice. Slow, so not part of scripts/check; the test skill and CI run it.
+# Fails when the mutation score is under 80% (a line no test runs counts as a survivor).
+# usage: sh scripts/mutate   (the whole solution: a path filter made it easy to mutate nothing and pass)
+# Needs dotnet-stryker as a local tool: dotnet new tool-manifest && dotnet tool install dotnet-stryker
+cd "$(dirname "$0")/.." || exit 1
+command -v dotnet >/dev/null || { echo "STACK: dotnet not found. Install the .NET SDK: https://dot.net"; exit 1; }
+dotnet tool list --local 2>/dev/null | grep -q '^dotnet-stryker ' || {
+  echo "STACK: dotnet-stryker not installed. Fix: dotnet new tool-manifest && dotnet tool install dotnet-stryker"; exit 1; }
+sln=$(ls ./*.sln ./*.slnx 2>/dev/null | head -1)
+[ -n "$sln" ] || { echo "STACK: no .sln or .slnx at the repo root"; exit 1; }
+tmp=$(mktemp -d) || exit 1
+trap 'rm -rf "$tmp"' EXIT
+# Reports go to a temp dir so the repo is not edited; cleartext prints the survivors here.
+dotnet tool run dotnet-stryker --solution "$sln" --break-at 80 --reporter cleartext --output "$tmp" || {
+  echo "MUTATION: mutation score under 80% (Survived / NoCoverage above). Fix: add a test case that fails on each listed mutant"
+  exit 1
+}

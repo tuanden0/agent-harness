@@ -1,0 +1,32 @@
+#!/bin/sh
+# JS/TS part of scripts/check: format, types, feature boundaries (AGENTS.md "Structure" 2),
+# no comments and no type escape hatches in src/features/ and src/internal/ (AGENTS.md "Trust"), tests.
+# Source lives in src/ (features in src/features/<name>/, shared code in src/internal/).
+# Tools are the repo's devDependencies: prettier, typescript, dependency-cruiser, @types/node.
+cd "$(dirname "$0")/.." || exit 1
+
+for tool in node npm; do
+  command -v "$tool" >/dev/null || { echo "STACK: $tool not found. Install Node.js 24+: https://nodejs.org/"; exit 1; }
+done
+for bin in prettier tsc depcruise; do
+  [ -e "node_modules/.bin/$bin" ] || { echo "STACK: node_modules/.bin/$bin missing. Fix: npm ci (or npm install -D prettier typescript dependency-cruiser @types/node)"; exit 1; }
+done
+
+# Only src/: the kit's markdown files are not the stack's to format.
+npx --no-install prettier --check src || { echo "FORMAT: files above need formatting"; echo "Fix: npx prettier --write src"; exit 1; }
+npx --no-install tsc -p tsconfig.json || exit 1
+out=$(npx --no-install depcruise src --config .dependency-cruiser.cjs 2>&1); rc=$?
+printf '%s\n' "$out"
+# dependency-cruiser only warns when it cannot parse TypeScript (e.g. typescript 7.0) and then
+# reports "no violations" over 0 modules, so fail closed on that warning and on an empty cruise.
+if printf '%s' "$out" | grep -qE 'missing-tsc-transpiler|\(0 modules'; then
+  echo "STACK: dependency-cruiser read no TypeScript. Fix: npm i -D typescript@^6 (it supports >=2 <7.0 and >=7.1)"
+  exit 1
+fi
+if [ $rc -ne 0 ]; then
+  echo "BOUNDARY: see the rule violations above"
+  echo "Fix: move the shared code to src/internal/, or pass it in from the caller. A feature never imports another feature."
+  exit 1
+fi
+node scripts/lint.mjs || exit 1
+node --test || exit 1
